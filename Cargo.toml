@@ -3,7 +3,7 @@ name = "xmip-core-transport-io-link"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-io-link"
+repository = "https://github.com/xmip-io/xmip-core-transport-io-link"
 description = "IO-Link transport: IEC 61131-9 over a serial line — M-sequences of type 0, 1 and 2, ISDU read and write of parameters, and the process data cycle; a Stream travels as one ISDU. A xmip-core-transport technology."
 publish.workspace = true
 

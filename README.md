@@ -1,8 +1,8 @@
 # xmip-core-transport-io-link
 
-IO-Link transport: IEC 61131-9 over a serial line — M-sequences of type 0, 1 and 2, ISDU read and write of parameters, and the process data cycle; a Stream travels as one ISDU. A technology of [xmip-core-transport](https://github.com/IlleNilsson/xmip-core-transport).
+IO-Link transport: IEC 61131-9 over a serial line — M-sequences of type 0, 1 and 2, ISDU read and write of parameters, and the process data cycle; a Stream travels as one ISDU. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/IlleNilsson/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
+A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls: scheme, authority, path and decoded query. Until 2026-09-28 it was read through the transport capability's `socket::target`, which split it on its first slash and left the query in the path.
 
 A Send Location writes the parameter its `index` and `subindex` settings name, through the port its address names: it sends to the empty target (`Configured::own_target`, `transport::destination::OWN`), which it reads, through `transport::destination::named`, as that parameter. A target naming another still wins — `0x0300/1` (ADR-0064, amendment 2026-11-10).
 
@@ -18,7 +18,7 @@ refused the port. The port is held for an M-sequence whole, and for an ISDU
 transfer whole (`serial::Exchange`), as another Location's M-sequence inside
 one would reach the device as part of it.
 
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/IlleNilsson/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
+A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
 
 A device at the far end of a real line reads each master message by the length its first two bytes tell, the control's read bit and the type, where no process data out rides (`MasterMessage::measure`), and says when it holds no ISDU in hand, between two transfers (`Device::idle`). The root's service test stands one so on a pseudo-terminal and a node's IO-Link Send Location writes a Stream to it (the owner, 2026-11-25: *just do your best for now*). The serial dependency here leaves out serial's port, so a build that links IO-Link brings it.
 
@@ -36,4 +36,4 @@ What a Location of this technology is configured with is two `const`s in its `de
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.
