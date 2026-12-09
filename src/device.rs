@@ -17,6 +17,7 @@ use crate::m_sequence::{Channel, DeviceMessage, MasterMessage};
 const INDEX_NOT_AVAILABLE: [u8; 2] = [0x80, 0x11];
 
 /// One device.
+#[derive(Debug)]
 pub struct Device {
     page: [u8; 32],
     parameters: HashMap<(u16, u8), Vec<u8>>,
@@ -154,8 +155,9 @@ impl Device {
             && self.request.len() >= length
         {
             self.request.truncate(length);
-            let response = self.serve(Isdu::decode(&self.request));
-            self.response = Some(response.encode());
+            // Every response is one `Isdu::response` bounded, so it encodes;
+            // were one not to, the master would read `BUSY` to its deadline.
+            self.response = self.serve(Isdu::decode(&self.request)).encode().ok();
             self.response_at = 0;
             self.request.clear();
         }
@@ -181,9 +183,10 @@ impl Device {
         chunk
     }
 
-    fn serve(&mut self, request: Result<Isdu, transport::TransportError>) -> Isdu {
+    fn serve(&mut self, request: transport::Result<Isdu>) -> Isdu {
         let negative = |service| {
-            Isdu::response(service, &INDEX_NOT_AVAILABLE).unwrap_or_else(|_| Isdu::read(0, 0))
+            Isdu::response(service, &INDEX_NOT_AVAILABLE)
+                .expect("a two-byte error code should fit any ISDU")
         };
         let Ok(request) = request else {
             return negative(Service::WriteResponseNegative);
@@ -193,7 +196,7 @@ impl Device {
             Service::WriteRequest if self.parameters.contains_key(&key) => {
                 self.parameters.insert(key, request.data);
                 Isdu::response(Service::WriteResponsePositive, &[])
-                    .unwrap_or_else(|_| negative(Service::WriteResponseNegative))
+                    .expect("an empty response should fit any ISDU")
             }
             Service::ReadRequest => match self.parameters.get(&key) {
                 Some(bytes) => Isdu::response(Service::ReadResponsePositive, bytes)
@@ -250,7 +253,10 @@ mod tests {
             "nothing asked yet"
         );
         assert!(device.idle(), "nothing in hand");
-        let request = Isdu::write(0x0100, 0, &[1, 2, 3]).expect("write").encode();
+        let request = Isdu::write(0x0100, 0, &[1, 2, 3])
+            .expect("write")
+            .encode()
+            .expect("encode");
         let mut address = isdu::START;
         for pair in request.chunks(2) {
             let mut two = pair.to_vec();
@@ -275,7 +281,10 @@ mod tests {
         let rest = device.answer(&MasterMessage::read(Kind::Type1, Channel::Isdu, 0));
         assert_eq!(rest.on_request[0], 0x51 ^ 3);
         assert!(device.idle(), "its response read whole");
-        let missing = Isdu::write(0x0200, 0, &[]).expect("write").encode();
+        let missing = Isdu::write(0x0200, 0, &[])
+            .expect("write")
+            .encode()
+            .expect("encode");
         for (n, pair) in missing.chunks(2).enumerate() {
             let mut two = pair.to_vec();
             two.resize(2, 0);

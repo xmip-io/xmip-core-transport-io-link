@@ -83,7 +83,7 @@ use crate::isdu::Service;
 
 /// The master's side of one port, speaking to the device on it.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IoLinkTransport {
     line: SerialTransport,
     device: Option<Arc<Mutex<Device>>>,
@@ -201,11 +201,11 @@ impl IoLinkTransport {
     /// would reach the device as part of this ISDU.
     ///
     /// # Errors
-    /// A device that stays busy past the timeout, or answers what is not
-    /// an ISDU.
+    /// A request longer than its length byte can say, a device that stays
+    /// busy past the timeout, or one that answers what is not an ISDU.
     pub fn transfer(&self, request: &Isdu) -> Result<Isdu> {
         let line = &mut self.line.exchanging();
-        let bytes = request.encode();
+        let bytes = request.encode()?;
         let mut address = isdu::START;
         for pair in bytes.chunks(2) {
             let mut two = pair.to_vec();

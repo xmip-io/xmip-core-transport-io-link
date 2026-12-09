@@ -118,8 +118,10 @@ impl Isdu {
     }
 
     /// The unit's bytes, checksum in place.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// A unit longer than its extended length byte can say.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![(self.service as u8) << 4 | 0x1, 0];
         if !self.service.is_response() {
             out.extend_from_slice(&self.index.to_be_bytes());
@@ -127,12 +129,13 @@ impl Isdu {
         }
         out.extend_from_slice(&self.data);
         out.push(0);
-        out[1] = u8::try_from(out.len()).unwrap_or(u8::MAX);
+        out[1] = u8::try_from(out.len())
+            .map_err(|_| protocol_error("an ISDU longer than its length byte can say"))?;
         let check = out.iter().fold(0u8, |acc, byte| acc ^ byte);
         if let Some(last) = out.last_mut() {
             *last = check;
         }
-        out
+        Ok(out)
     }
 
     /// The whole length of the unit the first two bytes of `head` name, or
@@ -189,24 +192,34 @@ mod tests {
     #[test]
     fn a_write_request_encodes_its_service_length_index_and_checksum() {
         let write = Isdu::write(0x0100, 0, &[1, 2, 3]).expect("write");
-        let wire = write.encode();
+        let wire = write.encode().expect("encode");
         assert_eq!(wire.len(), 9);
         assert_eq!(&wire[..5], &[0x31, 9, 0x01, 0x00, 0]);
         assert_eq!(wire.iter().fold(0u8, |acc, byte| acc ^ byte), 0);
         assert_eq!(Isdu::length_of(&wire), Some(9));
         assert_eq!(Isdu::decode(&wire).expect("decode"), write);
         let read = Isdu::read(0x0010, 2);
-        assert_eq!(Isdu::decode(&read.encode()).expect("decode"), read);
+        assert_eq!(
+            Isdu::decode(&read.encode().expect("encode")).expect("decode"),
+            read
+        );
         let ok = Isdu::response(Service::WriteResponsePositive, &[]).expect("ok");
-        assert_eq!(ok.encode(), [0x51, 3, 0x51 ^ 3]);
-        assert_eq!(Isdu::decode(&ok.encode()).expect("decode"), ok);
+        let wire = ok.encode().expect("encode");
+        assert_eq!(wire, [0x51, 3, 0x51 ^ 3]);
+        assert_eq!(Isdu::decode(&wire).expect("decode"), ok);
         let brim = Isdu::write(0, 0, &[9; DATA_MAX]).expect("brim");
-        assert_eq!(brim.encode().len(), MAX_LENGTH);
-        assert_eq!(Isdu::decode(&brim.encode()).expect("decode"), brim);
+        let wire = brim.encode().expect("encode");
+        assert_eq!(wire.len(), MAX_LENGTH);
+        assert_eq!(Isdu::decode(&wire).expect("decode"), brim);
         assert!(
             Isdu::write(0, 0, &[0; DATA_MAX + 1]).is_err(),
             "over the brim"
         );
+        let over = Isdu {
+            data: vec![0; usize::from(u8::MAX)],
+            ..brim
+        };
+        assert!(over.encode().is_err(), "a length its byte cannot say");
     }
 
     #[test]
@@ -217,12 +230,18 @@ mod tests {
             "extended length not there yet"
         );
         assert!(Isdu::decode(&[]).is_err(), "empty");
-        let mut wire = Isdu::write(1, 0, &[7]).expect("w").encode();
+        let mut wire = Isdu::write(1, 0, &[7])
+            .expect("w")
+            .encode()
+            .expect("encode");
         wire[4] ^= 1;
         assert!(Isdu::decode(&wire).is_err(), "checksum");
-        let wire = Isdu::write(1, 0, &[7]).expect("w").encode();
+        let wire = Isdu::write(1, 0, &[7])
+            .expect("w")
+            .encode()
+            .expect("encode");
         assert!(Isdu::decode(&wire[..5]).is_err(), "length not its bytes");
-        let mut unknown = Isdu::read(1, 0).encode();
+        let mut unknown = Isdu::read(1, 0).encode().expect("encode");
         unknown[0] = 0x91;
         let check = unknown[..unknown.len() - 1]
             .iter()

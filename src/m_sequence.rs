@@ -154,7 +154,8 @@ impl MasterMessage {
     /// The bytes on the line, checksum in place.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let control = (u8::from(self.read) << 7) | ((self.channel as u8) << 5) | self.address;
+        let control =
+            (u8::from(self.read) << 7) | ((self.channel as u8) << 5) | (self.address & 0x1f);
         let mut out = vec![control, (self.kind as u8) << 6];
         out.extend_from_slice(&self.process_out);
         out.extend_from_slice(&self.on_request);
