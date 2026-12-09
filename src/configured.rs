@@ -56,22 +56,22 @@ mod tests {
     use crate::{Device, STREAM_PARAMETER};
     use std::time::Duration;
     use transport::Transport;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn io_link_declares_its_settings_and_reads_through_them() {
-        assert_eq!(IoLinkTransport::SETTINGS.problems(), Vec::<String>::new());
-        let given = [
-            ("rate".to_string(), Given::Text("com3".to_string())),
+        IoLinkTransport::SETTINGS.assert_sound();
+        let settings = [
+            given("rate", "com3"),
             ("index".to_string(), Given::Integer(0x0200)),
-            ("timeout".to_string(), Given::Text("500ms".to_string())),
+            given("timeout", "500ms"),
         ];
-        let built = IoLinkTransport::open("COM4", Applies::Receive, &given).expect("built");
+        let built = IoLinkTransport::open("COM4", Applies::Receive, &settings).expect("built");
         assert_eq!((built.index, built.subindex), (0x0200, STREAM_PARAMETER.1));
         assert_eq!(built.timeout, Duration::from_millis(500));
         assert_eq!(built.origin(1, 0), "iolink://COM4/0x0001/0");
-        let given = [("rate".to_string(), Given::Text("com4".to_string()))];
-        let Err(refused) = IoLinkTransport::open("COM4", Applies::Send, &given) else {
+        let settings = [given("rate", "com4")];
+        let Err(refused) = IoLinkTransport::open("COM4", Applies::Send, &settings) else {
             panic!("com4 is not a rate");
         };
         assert!(refused.message.contains("\"rate\""), "{}", refused.message);
@@ -80,7 +80,7 @@ mod tests {
     #[test]
     fn a_send_location_writes_its_parameter_and_a_target_naming_another_wins() {
         let given = [
-            ("rate".to_string(), Given::Text("com3".to_string())),
+            given("rate", "com3"),
             ("index".to_string(), Given::Integer(0x0200)),
         ];
         let location = "iolink://COM4";
