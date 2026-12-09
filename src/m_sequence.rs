@@ -162,7 +162,9 @@ impl MasterMessage {
     pub fn encode(&self) -> Vec<u8> {
         let control =
             (u8::from(self.read) << 7) | ((self.channel as u8) << 5) | (self.address & 0x1f);
-        let mut out = vec![control, (self.kind as u8) << 6];
+        let bodies = self.process_out.len().saturating_add(self.on_request.len());
+        let mut out = Vec::with_capacity(bodies.saturating_add(2));
+        out.extend_from_slice(&[control, (self.kind as u8) << 6]);
         out.extend_from_slice(&self.process_out);
         out.extend_from_slice(&self.on_request);
         let check = checksum(&out);
