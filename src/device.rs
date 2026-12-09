@@ -54,8 +54,10 @@ impl Device {
     /// Hold `bytes` from `address` on the direct parameter page.
     #[must_use]
     pub fn with_page(mut self, address: u8, bytes: &[u8]) -> Self {
-        for (slot, byte) in self.page[usize::from(address & 0x1f)..]
+        for (slot, byte) in self
+            .page
             .iter_mut()
+            .skip(usize::from(address & 0x1f))
             .zip(bytes)
         {
             *slot = *byte;
@@ -128,7 +130,7 @@ impl Device {
                 .copied()
                 .collect();
         }
-        for (slot, byte) in self.page[at..].iter_mut().zip(&master.on_request) {
+        for (slot, byte) in self.page.iter_mut().skip(at).zip(&master.on_request) {
             *slot = *byte;
         }
         Vec::new()
@@ -174,7 +176,7 @@ impl Device {
             self.response_at = 0;
         }
         let at = self.response_at;
-        self.response_at += want;
+        self.response_at = at.saturating_add(want);
         let mut chunk: Vec<u8> = response.iter().skip(at).take(want).copied().collect();
         chunk.resize(want, 0);
         if self.response_at >= response.len() {
@@ -184,10 +186,14 @@ impl Device {
     }
 
     fn serve(&mut self, request: transport::Result<Isdu>) -> Isdu {
-        let negative = |service| {
-            Isdu::response(service, &INDEX_NOT_AVAILABLE)
-                .expect("a two-byte error code should fit any ISDU")
+        // A response of no data or of the two-byte error code fits any ISDU.
+        let fitting = |service, data: &[u8]| Isdu {
+            service,
+            index: 0,
+            subindex: 0,
+            data: data.to_vec(),
         };
+        let negative = |service| fitting(service, &INDEX_NOT_AVAILABLE);
         let Ok(request) = request else {
             return negative(Service::WriteResponseNegative);
         };
@@ -195,9 +201,9 @@ impl Device {
         match request.service {
             Service::WriteRequest if self.parameters.contains_key(&key) => {
                 self.parameters.insert(key, request.data);
-                Isdu::response(Service::WriteResponsePositive, &[])
-                    .expect("an empty response should fit any ISDU")
+                fitting(Service::WriteResponsePositive, &[])
             }
+            // A parameter over one ISDU is not available as one.
             Service::ReadRequest => match self.parameters.get(&key) {
                 Some(bytes) => Isdu::response(Service::ReadResponsePositive, bytes)
                     .unwrap_or_else(|_| negative(Service::ReadResponseNegative)),

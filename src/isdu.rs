@@ -122,19 +122,22 @@ impl Isdu {
     /// # Errors
     /// A unit longer than its extended length byte can say.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = vec![(self.service as u8) << 4 | 0x1, 0];
+        let mut body = Vec::with_capacity(self.data.len().saturating_add(3));
         if !self.service.is_response() {
-            out.extend_from_slice(&self.index.to_be_bytes());
-            out.push(self.subindex);
+            body.extend_from_slice(&self.index.to_be_bytes());
+            body.push(self.subindex);
         }
-        out.extend_from_slice(&self.data);
-        out.push(0);
-        out[1] = u8::try_from(out.len())
-            .map_err(|_| protocol_error("an ISDU longer than its length byte can say"))?;
+        body.extend_from_slice(&self.data);
+        // The service, the extended length and the checksum around the body.
+        let length = body
+            .len()
+            .checked_add(3)
+            .and_then(|counted| u8::try_from(counted).ok())
+            .ok_or_else(|| protocol_error("an ISDU longer than its length byte can say"))?;
+        let mut out = vec![(self.service as u8) << 4 | 0x1, length];
+        out.extend(body);
         let check = out.iter().fold(0u8, |acc, byte| acc ^ byte);
-        if let Some(last) = out.last_mut() {
-            *last = check;
-        }
+        out.push(check);
         Ok(out)
     }
 
@@ -155,16 +158,25 @@ impl Isdu {
     /// A length that is not the bytes present, a checksum that is not zero,
     /// or a service this transport does not speak.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let length = Self::length_of(bytes).ok_or_else(|| protocol_error("an ISDU cut short"))?;
+        let cut = || protocol_error("an ISDU cut short");
+        let length = Self::length_of(bytes).ok_or_else(cut)?;
         if length != bytes.len() || length < 3 {
             return Err(protocol_error("an ISDU whose length is not its bytes"));
         }
         if bytes.iter().fold(0u8, |acc, byte| acc ^ byte) != 0 {
             return Err(protocol_error("an ISDU whose checksum is not zero"));
         }
-        let service = Service::from_nibble(bytes[0] >> 4)?;
-        let at = if bytes[0] & 0x0f == 1 { 2 } else { 1 };
-        let body = &bytes[at..bytes.len() - 1];
+        let [first, ..] = bytes else {
+            return Err(cut());
+        };
+        let service = Service::from_nibble(first >> 4)?;
+        // The body follows the first byte, and the extended length where
+        // the first says one, and the checksum ends it.
+        let at = if first & 0x0f == 1 { 2 } else { 1 };
+        let (_check, body) = bytes
+            .get(at..)
+            .and_then(<[u8]>::split_last)
+            .ok_or_else(cut)?;
         if service.is_response() {
             return Ok(Self {
                 service,
@@ -173,13 +185,13 @@ impl Isdu {
                 data: body.to_vec(),
             });
         }
-        let (head, data) = body
-            .split_at_checked(3)
+        let ([high, low, subindex], data) = body
+            .split_first_chunk::<3>()
             .ok_or_else(|| protocol_error("a request without its index"))?;
         Ok(Self {
             service,
-            index: u16::from_be_bytes([head[0], head[1]]),
-            subindex: head[2],
+            index: u16::from_be_bytes([*high, *low]),
+            subindex: *subindex,
             data: data.to_vec(),
         })
     }
@@ -188,6 +200,7 @@ impl Isdu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_write_request_encodes_its_service_length_index_and_checksum() {
@@ -211,36 +224,38 @@ mod tests {
         let wire = brim.encode().expect("encode");
         assert_eq!(wire.len(), MAX_LENGTH);
         assert_eq!(Isdu::decode(&wire).expect("decode"), brim);
-        assert!(
-            Isdu::write(0, 0, &[0; DATA_MAX + 1]).is_err(),
+        assert_matches!(
+            Isdu::write(0, 0, &[0; DATA_MAX + 1]),
+            Err(_),
             "over the brim"
         );
         let over = Isdu {
             data: vec![0; usize::from(u8::MAX)],
             ..brim
         };
-        assert!(over.encode().is_err(), "a length its byte cannot say");
+        assert_matches!(over.encode(), Err(_), "a length its byte cannot say");
     }
 
     #[test]
     fn what_is_not_an_isdu_is_refused() {
-        assert!(Isdu::length_of(&[]).is_none());
-        assert!(
-            Isdu::length_of(&[0x31]).is_none(),
+        assert_matches!(Isdu::length_of(&[]), None);
+        assert_matches!(
+            Isdu::length_of(&[0x31]),
+            None,
             "extended length not there yet"
         );
-        assert!(Isdu::decode(&[]).is_err(), "empty");
+        assert_matches!(Isdu::decode(&[]), Err(_), "empty");
         let mut wire = Isdu::write(1, 0, &[7])
             .expect("w")
             .encode()
             .expect("encode");
         wire[4] ^= 1;
-        assert!(Isdu::decode(&wire).is_err(), "checksum");
+        assert_matches!(Isdu::decode(&wire), Err(_), "checksum");
         let wire = Isdu::write(1, 0, &[7])
             .expect("w")
             .encode()
             .expect("encode");
-        assert!(Isdu::decode(&wire[..5]).is_err(), "length not its bytes");
+        assert_matches!(Isdu::decode(&wire[..5]), Err(_), "length not its bytes");
         let mut unknown = Isdu::read(1, 0).encode().expect("encode");
         unknown[0] = 0x91;
         let check = unknown[..unknown.len() - 1]
@@ -248,8 +263,8 @@ mod tests {
             .fold(0u8, |acc, b| acc ^ b);
         let last = unknown.len() - 1;
         unknown[last] = check;
-        assert!(Isdu::decode(&unknown).is_err(), "8-bit index service");
+        assert_matches!(Isdu::decode(&unknown), Err(_), "8-bit index service");
         let short = [0x33, 0x33];
-        assert!(Isdu::decode(&short).is_err(), "no index");
+        assert_matches!(Isdu::decode(&short), Err(_), "no index");
     }
 }

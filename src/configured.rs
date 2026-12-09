@@ -43,9 +43,9 @@ impl Configured for IoLinkTransport {
             .find_map(|(name, baud)| (*name == rate).then_some(*baud))
             .ok_or_else(|| protocol_error(format!("{rate:?} is not an IO-Link rate")))?;
         let index = u16::try_from(settings.integer("index"))
-            .map_err(|_| protocol_error("an index is at most 0xffff"))?;
+            .map_err(|error| protocol_error(format!("an index is at most 0xffff: {error}")))?;
         let subindex = u8::try_from(settings.integer("subindex"))
-            .map_err(|_| protocol_error("a subindex is at most 0xff"))?;
+            .map_err(|error| protocol_error(format!("a subindex is at most 0xff: {error}")))?;
         Ok(Self::new(SerialTransport::new(address, baud)).about(index, subindex))
     }
 }

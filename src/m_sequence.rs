@@ -97,7 +97,13 @@ pub struct DeviceMessage {
 /// The eight-bit XOR of `bytes` under the seed, folded to six bits.
 #[must_use]
 pub fn checksum(bytes: &[u8]) -> u8 {
-    let eight = bytes.iter().fold(SEED, |acc, byte| acc ^ byte);
+    checksum_of(bytes.iter().copied())
+}
+
+/// [`checksum`] over bytes as they come, so a message read is checked with
+/// its check bits masked without a copy of it.
+fn checksum_of(bytes: impl IntoIterator<Item = u8>) -> u8 {
+    let eight = bytes.into_iter().fold(SEED, |acc, byte| acc ^ byte);
     let bit = |n: u8| (eight >> n) & 1;
     let d5 = bit(7) ^ bit(5) ^ bit(3) ^ bit(1);
     let d4 = bit(6) ^ bit(4) ^ bit(2) ^ bit(0);
@@ -159,7 +165,10 @@ impl MasterMessage {
         let mut out = vec![control, (self.kind as u8) << 6];
         out.extend_from_slice(&self.process_out);
         out.extend_from_slice(&self.on_request);
-        out[1] |= checksum(&out);
+        let check = checksum(&out);
+        if let Some(second) = out.get_mut(1) {
+            *second |= check;
+        }
         out
     }
 
@@ -167,7 +176,10 @@ impl MasterMessage {
     /// `process_out` bytes of process data out and a `read` or a write.
     #[must_use]
     pub const fn length(kind: Kind, process_out: usize, read: bool) -> usize {
-        2 + process_out + if read { 0 } else { kind.on_request() }
+        let on_request = if read { 0 } else { kind.on_request() };
+        // Counts a type and a configuration give: far below the top of a
+        // `usize`, and at it no message is that long.
+        process_out.saturating_add(on_request).saturating_add(2)
     }
 
     /// How long the master message `read` opens is, told by its first two
@@ -193,30 +205,31 @@ impl MasterMessage {
     /// Shorter than two bytes, a checksum that does not match, or a length
     /// that is not the type's.
     pub fn decode(bytes: &[u8], process_out: usize) -> Result<Self> {
-        if bytes.len() < 2 {
+        let [control, check, rest @ ..] = bytes else {
             return Err(protocol_error("a master message shorter than two bytes"));
-        }
-        let mut check = bytes.to_vec();
-        check[1] &= 0xc0;
-        if checksum(&check) != bytes[1] & 0x3f {
+        };
+        let unchecked = [*control, check & 0xc0]
+            .into_iter()
+            .chain(rest.iter().copied());
+        if checksum_of(unchecked) != check & 0x3f {
             return Err(protocol_error(
                 "a master message whose checksum does not match",
             ));
         }
-        let read = bytes[0] & 0x80 != 0;
-        let kind = Kind::from_bits(bytes[1] >> 6)?;
+        let read = control & 0x80 != 0;
+        let kind = Kind::from_bits(check >> 6)?;
+        let refused = || protocol_error("a master message that is not its type's length");
         if bytes.len() != Self::length(kind, process_out, read) {
-            return Err(protocol_error(
-                "a master message that is not its type's length",
-            ));
+            return Err(refused());
         }
+        let (process, on_request) = rest.split_at_checked(process_out).ok_or_else(refused)?;
         Ok(Self {
             read,
-            channel: Channel::from_bits(bytes[0] >> 5),
-            address: bytes[0] & 0x1f,
+            channel: Channel::from_bits(control >> 5),
+            address: control & 0x1f,
             kind,
-            process_out: bytes[2..2 + process_out].to_vec(),
-            on_request: bytes[2 + process_out..].to_vec(),
+            process_out: process.to_vec(),
+            on_request: on_request.to_vec(),
         })
     }
 }
@@ -225,7 +238,8 @@ impl DeviceMessage {
     /// The bytes on the line, checksum and status in place.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.process_in.len() + self.on_request.len() + 1);
+        let mut out =
+            Vec::with_capacity(Self::length(self.process_in.len(), self.on_request.len()));
         out.extend_from_slice(&self.process_in);
         out.extend_from_slice(&self.on_request);
         out.push((u8::from(self.event) << 7) | (u8::from(self.process_invalid) << 6));
@@ -240,7 +254,9 @@ impl DeviceMessage {
     /// `process_in` bytes of process data in and `on_request` bytes read.
     #[must_use]
     pub const fn length(process_in: usize, on_request: usize) -> usize {
-        process_in + on_request + 1
+        // Counts a type and a configuration give: far below the top of a
+        // `usize`, and at it no message is that long.
+        process_in.saturating_add(on_request).saturating_add(1)
     }
 
     /// The message `bytes` carry, `process_in` bytes of process data in
@@ -253,21 +269,18 @@ impl DeviceMessage {
         let (&status, body) = bytes
             .split_last()
             .ok_or_else(|| protocol_error("an empty device message"))?;
-        let mut check = body.to_vec();
-        check.push(status & 0xc0);
-        if checksum(&check) != status & 0x3f {
+        let unchecked = body.iter().copied().chain([status & 0xc0]);
+        if checksum_of(unchecked) != status & 0x3f {
             return Err(protocol_error(
                 "a device message whose checksum does not match",
             ));
         }
-        if body.len() < process_in {
-            return Err(protocol_error(
-                "a device message shorter than its process data",
-            ));
-        }
+        let (process, on_request) = body
+            .split_at_checked(process_in)
+            .ok_or_else(|| protocol_error("a device message shorter than its process data"))?;
         Ok(Self {
-            process_in: body[..process_in].to_vec(),
-            on_request: body[process_in..].to_vec(),
+            process_in: process.to_vec(),
+            on_request: on_request.to_vec(),
             event: status & 0x80 != 0,
             process_invalid: status & 0x40 != 0,
         })
@@ -277,6 +290,7 @@ impl DeviceMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_type_1_write_and_its_answer_round_trip_with_checksums() {
@@ -316,7 +330,7 @@ mod tests {
             MasterMessage::measure(&page.encode()).expect("page"),
             Some(3)
         );
-        assert!(MasterMessage::measure(&[0x81, 0xc0]).is_err(), "type 3");
+        assert_matches!(MasterMessage::measure(&[0x81, 0xc0]), Err(_), "type 3");
     }
 
     #[test]
@@ -342,20 +356,24 @@ mod tests {
 
     #[test]
     fn what_is_not_an_m_sequence_is_refused() {
-        assert!(MasterMessage::decode(&[0x80], 0).is_err(), "short");
+        assert_matches!(MasterMessage::decode(&[0x80], 0), Err(_), "short");
         let mut wire = MasterMessage::read(Kind::Type0, Channel::Page, 1).encode();
         wire[0] ^= 0x01;
-        assert!(MasterMessage::decode(&wire, 0).is_err(), "checksum");
+        assert_matches!(MasterMessage::decode(&wire, 0), Err(_), "checksum");
         let wire = MasterMessage::read(Kind::Type0, Channel::Page, 1).encode();
-        assert!(
-            MasterMessage::decode(&wire, 1).is_err(),
+        assert_matches!(
+            MasterMessage::decode(&wire, 1),
+            Err(_),
             "not the type's length"
         );
         let mut reserved = vec![0x81, 0xc0];
         reserved[1] |= checksum(&reserved);
-        assert!(MasterMessage::decode(&reserved, 0).is_err(), "type 3");
-        assert!(MasterMessage::write(Kind::Type0, Channel::Isdu, 0, &[1, 2]).is_err());
-        assert!(DeviceMessage::decode(&[], 0).is_err(), "empty");
+        assert_matches!(MasterMessage::decode(&reserved, 0), Err(_), "type 3");
+        assert_matches!(
+            MasterMessage::write(Kind::Type0, Channel::Isdu, 0, &[1, 2]),
+            Err(_)
+        );
+        assert_matches!(DeviceMessage::decode(&[], 0), Err(_), "empty");
         let mut wire = DeviceMessage {
             process_in: vec![9],
             on_request: Vec::new(),
@@ -363,11 +381,12 @@ mod tests {
             process_invalid: false,
         }
         .encode();
-        assert!(
-            DeviceMessage::decode(&wire, 4).is_err(),
+        assert_matches!(
+            DeviceMessage::decode(&wire, 4),
+            Err(_),
             "shorter than its process data"
         );
         wire[0] ^= 0x01;
-        assert!(DeviceMessage::decode(&wire, 1).is_err(), "checksum");
+        assert_matches!(DeviceMessage::decode(&wire, 1), Err(_), "checksum");
     }
 }
