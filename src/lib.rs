@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// Bytes off the wire are a Party's: arithmetic on them is checked, and every
+// index into them is a `get`. A test indexes the bytes it built itself.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that are parameters of an IO-Link device. One parameter — an
 //! index and a subindex — is one Stream: reading it is an ISDU read,
@@ -38,6 +44,8 @@ pub mod device;
 #[cfg(feature = "default")]
 pub mod isdu;
 #[cfg(feature = "default")]
+mod loopback;
+#[cfg(feature = "default")]
 pub mod m_sequence;
 
 #[cfg(feature = "default")]
@@ -66,15 +74,9 @@ use net::Target;
 #[cfg(feature = "default")]
 use serial::{Exchange, Framing, SerialTransport};
 #[cfg(feature = "default")]
-use transport::ArrivalIdentity;
-#[cfg(feature = "default")]
 use transport::arrived::next_arrival;
 #[cfg(feature = "default")]
 use transport::error::{Result, protocol_error};
-#[cfg(feature = "default")]
-use transport::held::Held;
-#[cfg(feature = "default")]
-use transport::loopback::{FarEnd, LOOPBACK_TIMEOUT, Loopback};
 #[cfg(feature = "default")]
 use transport::{Acknowledgement, Arrived, Configured, Directions, Transport};
 
@@ -83,7 +85,7 @@ use crate::isdu::Service;
 
 /// The master's side of one port, speaking to the device on it.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct IoLinkTransport {
     line: SerialTransport,
     device: Option<Arc<Mutex<Device>>>,
@@ -201,22 +203,27 @@ impl IoLinkTransport {
     /// would reach the device as part of this ISDU.
     ///
     /// # Errors
-    /// A device that stays busy past the timeout, or answers what is not
-    /// an ISDU.
+    /// A request longer than its length byte can say, a device that stays
+    /// busy past the timeout, or one that answers what is not an ISDU.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the port is held for the whole transfer, so no other Location's M-sequence \
+                  falls inside this ISDU"
+    )]
     pub fn transfer(&self, request: &Isdu) -> Result<Isdu> {
         let line = &mut self.line.exchanging();
-        let bytes = request.encode();
+        let bytes = request.encode()?;
         let mut address = isdu::START;
         for pair in bytes.chunks(2) {
-            let mut two = pair.to_vec();
-            two.resize(2, 0);
+            // The last pair of an odd count padded with zero.
+            let two = [pair.first(), pair.get(1)].map(|byte| byte.copied().unwrap_or(0));
             self.sequence(
                 line,
                 &MasterMessage::write(Kind::Type1, Channel::Isdu, address, &two)?,
             )?;
-            address = (address + 1) & isdu::COUNT_MASK;
+            address = address.wrapping_add(1) & isdu::COUNT_MASK;
         }
-        let deadline = Instant::now() + self.timeout;
+        let began = Instant::now();
         let mut response = loop {
             let first = self
                 .sequence(
@@ -227,7 +234,7 @@ impl IoLinkTransport {
             if first.first() != Some(&isdu::BUSY) {
                 break first;
             }
-            if Instant::now() >= deadline {
+            if began.elapsed() >= self.timeout {
                 return Err(protocol_error("the device stayed busy past the deadline"));
             }
         };
@@ -242,7 +249,7 @@ impl IoLinkTransport {
                 )?
                 .on_request;
             response.extend_from_slice(&more);
-            address = (address + 1) & isdu::COUNT_MASK;
+            address = address.wrapping_add(1) & isdu::COUNT_MASK;
         }
         response.truncate(length);
         Isdu::decode(&response)
@@ -292,10 +299,12 @@ impl IoLinkTransport {
         let Some(path) = transport::destination::named(path) else {
             return Ok((self.index, self.subindex));
         };
-        let bad = || protocol_error(format!("{target:?} is not 0x<index>/<sub>"));
-        let (index, subindex) = path.split_once('/').ok_or_else(bad)?;
-        let index = prefixed_number(index).map_err(|_| bad())?;
-        Ok((index, subindex.parse().map_err(|_| bad())?))
+        let bad = |why: &dyn std::fmt::Display| {
+            protocol_error(format!("{target:?} is not 0x<index>/<sub>: {why}"))
+        };
+        let (index, subindex) = path.split_once('/').ok_or_else(|| bad(&"no slash"))?;
+        let index = prefixed_number(index).map_err(|error| bad(&error))?;
+        Ok((index, subindex.parse().map_err(|error| bad(&error))?))
     }
 }
 
@@ -351,67 +360,11 @@ impl Transport for IoLinkTransport {
     }
 }
 
-#[cfg(feature = "default")]
-impl IoLinkTransport {
-    /// Both ends on the serial technology's in-process line: a master and a
-    /// device holding the Stream parameter empty, the loopback timeout on
-    /// the master.
-    #[must_use]
-    pub fn loopback() -> Self {
-        let device =
-            Device::new(0).with_parameter(STREAM_PARAMETER.0, STREAM_PARAMETER.1, Vec::new());
-        Self::new(SerialTransport::loopback())
-            .attached(device)
-            .timing_out_after(LOOPBACK_TIMEOUT)
-    }
-
-    /// The same master with `device` at the far end of its line, answering
-    /// every M-sequence as it is written.
-    #[must_use]
-    pub fn attached(mut self, device: Device) -> Self {
-        self.device = Some(Arc::new(Mutex::new(device)));
-        self
-    }
-}
-
-#[cfg(feature = "default")]
-impl Loopback for IoLinkTransport {
-    fn arrival_identity(&self) -> ArrivalIdentity {
-        ArrivalIdentity::Named(&[context::property::IO_LINK_PORT])
-    }
-
-    /// A Stream travels as one ISDU, and an ISDU is at most 238 bytes with
-    /// its framing.
-    fn ceiling(&self) -> Option<usize> {
-        Some(DATA_MAX)
-    }
-
-    /// The device holding what the master wrote, until it is read back.
-    fn far_end(&self) -> Result<Box<dyn FarEnd>> {
-        if self.device.is_none() {
-            return Err(protocol_error("a port with no device attached in-process"));
-        }
-        let master = self.clone();
-        Ok(Box::new(Held::new(
-            self.origin(self.index, self.subindex),
-            move || next_arrival(master.receive()?, "nothing came back from the device")?.taken(),
-        )))
-    }
-
-    fn send_to(&self, address: &str, payload: &[u8]) -> Result<()> {
-        self.send(address, payload)
-    }
-
-    /// In order on one thread: the device answers as the master writes, so
-    /// the write goes first and the read-back finds what it left.
-    fn exchanges_in_order(&self) -> bool {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+    use transport::loopback::Loopback;
 
     /// The shapes a protocol breaks on, as the System Tests list them, cut
     /// to the ceiling where they are longer.
@@ -438,7 +391,7 @@ mod tests {
         assert_eq!(arrived.bytes, b"one ISDU");
         assert_eq!(arrived.origin_uri, "iolink://loopback/0x0100/0");
         assert_eq!(loopback.ceiling(), Some(232));
-        assert!(loopback.refuses(b"one ISDU").is_none());
+        assert_matches!(loopback.refuses(b"one ISDU"), None);
         assert_eq!(loopback.name(), "io-link");
         assert!(loopback.claims().is_none());
     }
@@ -482,8 +435,8 @@ mod tests {
         assert_eq!(read.taken().expect("taken").bytes, [] as [u8; 0]);
         let error = master.send("", b"x").expect_err("no such parameter");
         assert!(error.message.contains("WriteResponseNegative"), "{error}");
-        assert!(master.receive().is_err(), "no such parameter to read");
-        assert!(master.send("0200/1", b"x").is_err(), "not hex");
+        assert_matches!(master.receive(), Err(_), "no such parameter to read");
+        assert_matches!(master.send("0200/1", b"x"), Err(_), "not hex");
         assert_eq!(master.read_page(0x08).expect("page"), 0x23);
         assert_eq!(master.cycle(&[9, 9]).expect("cycle"), [0, 0]);
     }
@@ -517,6 +470,6 @@ mod tests {
     fn a_port_with_no_device_in_process_has_no_far_end() {
         let master = IoLinkTransport::new(SerialTransport::loopback());
         assert!(master.far_end().is_err());
-        assert!(master.receive().is_err(), "nobody answers an ISDU");
+        assert_matches!(master.receive(), Err(_), "nobody answers an ISDU");
     }
 }
